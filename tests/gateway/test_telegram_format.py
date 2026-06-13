@@ -798,6 +798,124 @@ async def test_send_escapes_chunk_indicator_for_markdownv2(adapter):
     assert re.search(r" \\\([0-9]+/[0-9]+\\\)$", sent_texts[-1])
 
 
+@pytest.mark.asyncio
+async def test_send_uses_rich_message_when_enabled_under_32k():
+    adapter = TelegramAdapter(PlatformConfig(
+        enabled=True,
+        token="fake-token",
+        extra={"rich_messages": True},
+    ))
+    adapter._bot = MagicMock()
+    adapter._bot._post = AsyncMock(return_value={"message_id": 42})
+    adapter._bot.send_message = AsyncMock()
+    adapter.send_typing = AsyncMock()
+
+    content = (
+        "# Solar table\n\n"
+        "| Metric | Value |\n"
+        "|:-------|------:|\n"
+        "| Price  | **42** |\n"
+        "\n"
+        + ("x" * 5000)
+    )
+
+    result = await adapter.send(
+        "123",
+        content,
+        reply_to="99",
+        metadata={"thread_id": "77"},
+    )
+
+    assert result.success is True
+    assert result.message_id == "42"
+    assert result.raw_response["rich_message"] is True
+    adapter._bot.send_message.assert_not_awaited()
+    adapter._bot._post.assert_awaited_once()
+    endpoint = adapter._bot._post.await_args.args[0]
+    payload = adapter._bot._post.await_args.kwargs["data"]
+    assert endpoint == "sendRichMessage"
+    assert payload["chat_id"] == 123
+    assert payload["message_thread_id"] == 77
+    assert payload["reply_parameters"] == {"message_id": 99}
+    assert payload["rich_message"] == {"markdown": content}
+    assert payload["disable_notification"] is True
+
+
+@pytest.mark.asyncio
+async def test_send_rich_message_falls_back_to_legacy_chunks_when_rejected():
+    adapter = TelegramAdapter(PlatformConfig(
+        enabled=True,
+        token="fake-token",
+        extra={"rich_messages": True},
+    ))
+    adapter.MAX_MESSAGE_LENGTH = 80
+    adapter._bot = MagicMock()
+    adapter._bot._post = AsyncMock(side_effect=Exception("method not found"))
+    sent_texts = []
+
+    async def _fake_send_message(**kwargs):
+        sent_texts.append(kwargs["text"])
+        return SimpleNamespace(message_id=len(sent_texts))
+
+    adapter._bot.send_message = AsyncMock(side_effect=_fake_send_message)
+    adapter.send_typing = AsyncMock()
+
+    result = await adapter.send("123", ("**bold** " * 80).strip())
+
+    assert result.success is True
+    assert result.raw_response.get("rich_message") is None
+    assert len(sent_texts) > 1
+    adapter._bot._post.assert_awaited_once()
+    assert adapter._bot.send_message.await_count == len(sent_texts)
+
+
+@pytest.mark.asyncio
+async def test_send_keeps_legacy_chunks_when_rich_messages_disabled(adapter):
+    adapter.MAX_MESSAGE_LENGTH = 80
+    adapter._bot = MagicMock()
+    adapter._bot._post = AsyncMock()
+    sent_texts = []
+
+    async def _fake_send_message(**kwargs):
+        sent_texts.append(kwargs["text"])
+        return SimpleNamespace(message_id=len(sent_texts))
+
+    adapter._bot.send_message = AsyncMock(side_effect=_fake_send_message)
+    adapter.send_typing = AsyncMock()
+
+    result = await adapter.send("123", ("**bold** " * 80).strip())
+
+    assert result.success is True
+    assert len(sent_texts) > 1
+    adapter._bot._post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_send_keeps_legacy_chunks_when_content_exceeds_rich_limit():
+    adapter = TelegramAdapter(PlatformConfig(
+        enabled=True,
+        token="fake-token",
+        extra={"rich_messages": True, "rich_message_max_length": 32},
+    ))
+    adapter.MAX_MESSAGE_LENGTH = 20
+    adapter._bot = MagicMock()
+    adapter._bot._post = AsyncMock()
+    sent_texts = []
+
+    async def _fake_send_message(**kwargs):
+        sent_texts.append(kwargs["text"])
+        return SimpleNamespace(message_id=len(sent_texts))
+
+    adapter._bot.send_message = AsyncMock(side_effect=_fake_send_message)
+    adapter.send_typing = AsyncMock()
+
+    result = await adapter.send("123", "x" * 33)
+
+    assert result.success is True
+    assert len(sent_texts) > 1
+    adapter._bot._post.assert_not_awaited()
+
+
 # =========================================================================
 # edit_message — streaming Markdown safety
 # =========================================================================

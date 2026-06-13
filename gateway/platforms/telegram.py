@@ -344,6 +344,7 @@ class TelegramAdapter(BasePlatformAdapter):
 
     # Telegram message limits
     MAX_MESSAGE_LENGTH = 4096
+    RICH_MESSAGE_MAX_LENGTH = 32768
     supports_code_blocks = True  # Telegram MarkdownV2 renders fenced code blocks
     # Threshold for detecting Telegram client-side message splits.
     # When a chunk is near this limit, a continuation is almost certain.
@@ -410,6 +411,13 @@ class TelegramAdapter(BasePlatformAdapter):
         self._mention_patterns = self._compile_mention_patterns()
         self._reply_to_mode: str = getattr(config, 'reply_to_mode', 'first') or 'first'
         self._disable_link_previews: bool = self._coerce_bool_extra("disable_link_previews", False)
+        self._rich_messages_enabled: bool = self._coerce_bool_extra("rich_messages", False)
+        self._rich_message_max_length: int = self._coerce_int_extra(
+            "rich_message_max_length",
+            self.RICH_MESSAGE_MAX_LENGTH,
+            min_value=1,
+            max_value=self.RICH_MESSAGE_MAX_LENGTH,
+        )
         # Buffer rapid/album photo updates so Telegram image bursts are handled
         # as a single MessageEvent instead of self-interrupting multiple turns.
         self._media_batch_delay_seconds = float(os.getenv("HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS", "0.8"))
@@ -893,12 +901,130 @@ class TelegramAdapter(BasePlatformAdapter):
             return default
         return bool(value)
 
+    def _coerce_int_extra(
+        self,
+        key: str,
+        default: int,
+        *,
+        min_value: Optional[int] = None,
+        max_value: Optional[int] = None,
+    ) -> int:
+        value = self.config.extra.get(key) if getattr(self.config, "extra", None) else None
+        try:
+            parsed = int(value) if value is not None else int(default)
+        except (TypeError, ValueError):
+            parsed = int(default)
+        if min_value is not None:
+            parsed = max(parsed, min_value)
+        if max_value is not None:
+            parsed = min(parsed, max_value)
+        return parsed
+
     def _link_preview_kwargs(self) -> Dict[str, Any]:
         if not getattr(self, "_disable_link_previews", False):
             return {}
         if LinkPreviewOptions is not None:
             return {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
         return {"disable_web_page_preview": True}
+
+    @staticmethod
+    def _utf8_message_len(text: str) -> int:
+        return len(text.encode("utf-8"))
+
+    @staticmethod
+    def _message_id_from_raw_result(result: Any) -> Optional[str]:
+        if isinstance(result, dict):
+            message_id = result.get("message_id")
+        else:
+            message_id = getattr(result, "message_id", None)
+        return str(message_id) if message_id is not None else None
+
+    def _should_attempt_rich_message(self, content: str) -> bool:
+        if not getattr(self, "_rich_messages_enabled", False):
+            return False
+        limit = getattr(self, "_rich_message_max_length", self.RICH_MESSAGE_MAX_LENGTH)
+        return self._utf8_message_len(content) <= limit
+
+    async def _try_send_rich_message(
+        self,
+        chat_id: str,
+        content: str,
+        reply_to: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[SendResult]:
+        """Send Bot API 10.1 rich Markdown when enabled, else use legacy sends.
+
+        python-telegram-bot 22.x does not expose sendRichMessage yet. Its
+        private _post method can still call a newly added Bot API endpoint
+        through the same configured request client, preserving Hermes'
+        Telegram proxy/local-server setup and falling back if the server
+        rejects the method.
+        """
+        if not self._should_attempt_rich_message(content):
+            return None
+        if not self._bot or not hasattr(self._bot, "_post"):
+            return None
+
+        thread_id = self._metadata_thread_id(metadata)
+        requested_thread_id = self._message_thread_id_for_send(thread_id)
+        metadata_reply_to = self._metadata_reply_to_message_id(metadata)
+        private_dm_topic_send = self._is_private_dm_topic_send(chat_id, thread_id, metadata)
+        dm_topic_reply_to_off = (
+            private_dm_topic_send
+            and self._reply_to_mode == "off"
+            and bool(metadata and metadata.get("telegram_dm_topic_reply_fallback"))
+        )
+        reply_to_source = reply_to or (
+            str(metadata_reply_to) if private_dm_topic_send and metadata_reply_to is not None else None
+        )
+        if private_dm_topic_send:
+            should_thread = reply_to_source is not None and self._reply_to_mode != "off"
+        else:
+            should_thread = self._should_thread_reply(reply_to_source, 0)
+        reply_to_id = int(reply_to_source) if should_thread and reply_to_source else None
+        if private_dm_topic_send and reply_to_id is None and not dm_topic_reply_to_off:
+            return SendResult(
+                success=False,
+                error=self._dm_topic_missing_anchor_error(),
+                retryable=False,
+            )
+
+        data: Dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "rich_message": {"markdown": content},
+            **self._thread_kwargs_for_send(
+                chat_id,
+                thread_id,
+                metadata,
+                reply_to_message_id=reply_to_id,
+                reply_to_mode=self._reply_to_mode,
+            ),
+            **self._notification_kwargs(metadata),
+        }
+        if reply_to_id is not None:
+            data["reply_parameters"] = {"message_id": reply_to_id}
+
+        try:
+            result = await self._bot._post("sendRichMessage", data=data)
+        except Exception as rich_err:
+            logger.warning(
+                "[%s] Telegram sendRichMessage failed, falling back to legacy sendMessage: %s",
+                self.name,
+                rich_err,
+            )
+            return None
+
+        message_id = self._message_id_from_raw_result(result)
+        return SendResult(
+            success=True,
+            message_id=message_id,
+            raw_response={
+                "message_ids": [message_id] if message_id else [],
+                "requested_thread_id": requested_thread_id,
+                "thread_fallback": False,
+                "rich_message": True,
+            },
+        )
 
     async def _drain_polling_connections(self) -> None:
         """Reset the httpx connection pool used for getUpdates polling.
@@ -1865,6 +1991,15 @@ class TelegramAdapter(BasePlatformAdapter):
         # Skip whitespace-only text to prevent Telegram 400 empty-text errors.
         if not content or not content.strip():
             return SendResult(success=True, message_id=None)
+
+        rich_result = await self._try_send_rich_message(chat_id, content, reply_to, metadata)
+        if rich_result is not None:
+            if rich_result.success:
+                try:
+                    await self.send_typing(chat_id, metadata=metadata)
+                except Exception:
+                    pass
+            return rich_result
         
         try:
             # Format and split message if needed

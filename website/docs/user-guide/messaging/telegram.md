@@ -919,6 +919,23 @@ gateway:
 
 When enabled, Hermes attaches Telegram's `LinkPreviewOptions(is_disabled=True)` to every outgoing message and falls back to the legacy `disable_web_page_preview` parameter on older `python-telegram-bot` versions.
 
+### Rich Messages
+
+Telegram Bot API 10.1 adds `sendRichMessage`, which accepts rich Markdown with native tables, headings, lists, media blocks, formulas, footnotes, details blocks, and up to 32768 UTF-8 characters. Hermes keeps the legacy 4096-character `sendMessage` chunking path as the default, because older bot API servers and python-telegram-bot releases may not expose the rich method yet.
+
+Opt in when your bot server supports Bot API 10.1:
+
+```yaml
+gateway:
+  platforms:
+    telegram:
+      extra:
+        rich_messages: true
+        rich_message_max_length: 32768
+```
+
+When `rich_messages` is enabled, Hermes sends one rich Markdown payload through Telegram's Bot API client for messages at or below `rich_message_max_length`. If Telegram rejects `sendRichMessage`, Hermes logs the failure and falls back to the existing `sendMessage` chunking path for that send.
+
 ## Group Allowlisting
 
 Telegram groups and forum chats have two orthogonal gates you can configure:
